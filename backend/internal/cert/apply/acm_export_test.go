@@ -20,9 +20,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/alibabacloud-go/tea/dara"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/acm"
 	acmtypes "github.com/aws/aws-sdk-go-v2/service/acm/types"
+	alidns "github.com/go-acme/alidns-20150109/v4/client"
 	"github.com/youmark/pkcs8"
 )
 
@@ -283,17 +285,17 @@ func testLogger(t *testing.T) *public.Logger {
 }
 
 type recorder struct {
-	upserts   [][]acmValidationRecord
+	ensures   [][]acmValidationRecord
 	saved     []string
 	local     map[string]any // 本地证书库里的一行
-	upsertErr error
+	ensureErr error
 }
 
 func (r *recorder) deps() acmExportDeps {
 	return acmExportDeps{
-		upsertCNAMEs: func(_ context.Context, records []acmValidationRecord) error {
-			r.upserts = append(r.upserts, records)
-			return r.upsertErr
+		ensureCNAMEs: func(_ context.Context, records []acmValidationRecord) error {
+			r.ensures = append(r.ensures, records)
+			return r.ensureErr
 		},
 		findLocalByLeaf: func(leafDER []byte) (map[string]any, error) {
 			if r.local == nil {
@@ -348,8 +350,8 @@ func TestRunACMExportNewCertificate(t *testing.T) {
 		len(aws.ToString(req.IdempotencyToken)) > 32 {
 		t.Fatalf("unexpected request: %+v", req)
 	}
-	if len(r.upserts) != 1 || len(r.upserts[0]) != 1 {
-		t.Fatalf("want one deduped CNAME upsert, got %+v", r.upserts)
+	if len(r.ensures) != 1 || len(r.ensures[0]) != 1 {
+		t.Fatalf("want one deduped CNAME ensure call, got %+v", r.ensures)
 	}
 	if f.exports != 1 || len(r.saved) != 1 {
 		t.Fatalf("exports=%d saved=%d", f.exports, len(r.saved))
@@ -461,8 +463,8 @@ func TestRunACMExportPendingTimeout(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "下次执行会继续") {
 		t.Fatalf("want pending timeout error, got %v", err)
 	}
-	if len(f.requests) != 0 || len(r.upserts) != 1 {
-		t.Fatalf("pending cert should be reused (requests=%d) and CNAME upserted once (upserts=%d)", len(f.requests), len(r.upserts))
+	if len(f.requests) != 0 || len(r.ensures) != 1 {
+		t.Fatalf("pending cert should be reused (requests=%d) and CNAME ensured once (ensures=%d)", len(f.requests), len(r.ensures))
 	}
 }
 
@@ -486,7 +488,7 @@ func TestRunACMExportFailsWhenRenewalRepairFails(t *testing.T) {
 	}
 	f := &fakeACM{certs: map[string]*acmtypes.CertificateDetail{"arn:1": d}, describes: map[string]int{},
 		exportPEM: [3]string{tc.leafPEM, tc.chainPEM, tc.keyPEM}}
-	r := &recorder{local: map[string]any{"cert": tc.leafPEM, "key": tc.keyPEM}, upsertErr: errors.New("access denied")}
+	r := &recorder{local: map[string]any{"cert": tc.leafPEM, "key": tc.keyPEM}, ensureErr: errors.New("access denied")}
 	_, err := runACMExport(context.Background(), f, domains, acmtypes.KeyAlgorithmRsa2048, time.Second, r.deps(), testLogger(t))
 	if err == nil || !strings.Contains(err.Error(), "补写 CNAME 失败") {
 		t.Fatalf("renewal repair failure must fail the node, got %v", err)
@@ -544,5 +546,124 @@ func TestACMCommonNameWithin64(t *testing.T) {
 	}
 	if _, _, err := acmCommonNameAndSANs([]string{long}); err == nil {
 		t.Fatal("all names over 64 should fail")
+	}
+}
+
+func TestCheckExistingCNAME(t *testing.T) {
+	r := acmValidationRecord{Name: "_h.a.example.com.", Value: "_v.wzccmgtwzk.acm-validations.aws."}
+	for _, same := range []string{"_v.wzccmgtwzk.acm-validations.aws.", "_V.wzccmgtwzk.ACM-validations.aws", " _v.wzccmgtwzk.acm-validations.aws "} {
+		if ok, err := checkExistingCNAME(r, same); !ok || err != nil {
+			t.Fatalf("%q should count as the same record: ok=%v err=%v", same, ok, err)
+		}
+	}
+	// ACM 接受去掉开头下划线的值
+	if ok, err := checkExistingCNAME(r, "v.wzccmgtwzk.acm-validations.aws"); !ok || err != nil {
+		t.Fatalf("value without the leading underscore should be accepted: ok=%v err=%v", ok, err)
+	}
+	ok, err := checkExistingCNAME(r, "_other.xyz.acm-validations.aws.")
+	if ok || err == nil || !strings.Contains(err.Error(), "没有覆盖") {
+		t.Fatalf("different value must be rejected without overwrite: ok=%v err=%v", ok, err)
+	}
+}
+
+func TestPickAliDNSRecord(t *testing.T) {
+	r := acmValidationRecord{Name: "_h.a.example.com.", Value: "_v.acm-validations.aws."}
+	rec := func(rr, line, value string) *alidns.DescribeSubDomainRecordsResponseBodyDomainRecordsRecord {
+		return &alidns.DescribeSubDomainRecordsResponseBodyDomainRecordsRecord{RR: dara.String(rr), Line: dara.String(line), Value: dara.String(value), Type: dara.String("CNAME")}
+	}
+	got, err := pickAliDNSRecord(nil, "_h.a", r)
+	if got != nil || err != nil {
+		t.Fatalf("no records: got=%v err=%v", got, err)
+	}
+	same := rec("_h.a", "default", "_v.acm-validations.aws")
+	if got, err := pickAliDNSRecord([]*alidns.DescribeSubDomainRecordsResponseBodyDomainRecordsRecord{same}, "_h.a", r); got != same || err != nil {
+		t.Fatalf("same value on default line should be reused: got=%v err=%v", got, err)
+	}
+	// 其他线路上同值的记录不影响；没有默认线路记录时返回 nil，由调用方新建。
+	if got, err := pickAliDNSRecord([]*alidns.DescribeSubDomainRecordsResponseBodyDomainRecordsRecord{rec("_h.a", "oversea", "_v.acm-validations.aws.")}, "_h.a", r); got != nil || err != nil {
+		t.Fatalf("same value on another line: got=%v err=%v", got, err)
+	}
+	// 其他线路上不同值的记录：冲突，不能新建默认线路记录。
+	_, err = pickAliDNSRecord([]*alidns.DescribeSubDomainRecordsResponseBodyDomainRecordsRecord{rec("_h.a", "oversea", "other.example.net")}, "_h.a", r)
+	if err == nil || !strings.Contains(err.Error(), "oversea") || !strings.Contains(err.Error(), "没有覆盖") {
+		t.Fatalf("different value on a non-default line must conflict, got %v", err)
+	}
+	// 默认线路同值 + 其他线路不同值：仍然冲突。
+	_, err = pickAliDNSRecord([]*alidns.DescribeSubDomainRecordsResponseBodyDomainRecordsRecord{same, rec("_h.a", "telecom", "other.example.net")}, "_h.a", r)
+	if err == nil {
+		t.Fatal("conflict on another line must be reported even when the default line matches")
+	}
+	// 其他线路上同名的 A 记录：冲突（ACM 从境外查询可能拿到它）。
+	aRec := rec("_h.a", "oversea", "192.0.2.1")
+	aRec.Type = dara.String("A")
+	_, err = pickAliDNSRecord([]*alidns.DescribeSubDomainRecordsResponseBodyDomainRecordsRecord{same, aRec}, "_h.a", r)
+	if err == nil || !strings.Contains(err.Error(), "同名 A 记录") {
+		t.Fatalf("a same-name A record on another line must conflict, got %v", err)
+	}
+	// 子域名不同的记录（查询结果里不该有，防御一下）不参与判断。
+	if got, err := pickAliDNSRecord([]*alidns.DescribeSubDomainRecordsResponseBodyDomainRecordsRecord{rec("_x.a", "default", "other.example.net")}, "_h.a", r); got != nil || err != nil {
+		t.Fatalf("other RR should be ignored: got=%v err=%v", got, err)
+	}
+}
+
+func TestCollectAliDNSPages(t *testing.T) {
+	type rec = alidns.DescribeSubDomainRecordsResponseBodyDomainRecordsRecord
+	body := func(total *int64, n int) *alidns.DescribeSubDomainRecordsResponseBody {
+		recs := make([]*rec, n)
+		for i := range recs {
+			recs[i] = &rec{RR: dara.String("x")}
+		}
+		return &alidns.DescribeSubDomainRecordsResponseBody{TotalCount: total, DomainRecords: &alidns.DescribeSubDomainRecordsResponseBodyDomainRecords{Record: recs}}
+	}
+	pages := func(bodies ...*alidns.DescribeSubDomainRecordsResponseBody) func(int64) (*alidns.DescribeSubDomainRecordsResponseBody, error) {
+		return func(p int64) (*alidns.DescribeSubDomainRecordsResponseBody, error) {
+			if int(p) > len(bodies) {
+				return body(dara.Int64(0), 0), nil
+			}
+			return bodies[p-1], nil
+		}
+	}
+	if got, err := collectAliDNSPages(pages(body(dara.Int64(0), 0))); err != nil || len(got) != 0 {
+		t.Fatalf("empty result: got=%d err=%v", len(got), err)
+	}
+	if got, err := collectAliDNSPages(pages(body(dara.Int64(150), 100), body(dara.Int64(150), 50))); err != nil || len(got) != 150 {
+		t.Fatalf("two full pages: got=%d err=%v", len(got), err)
+	}
+	if _, err := collectAliDNSPages(pages(body(nil, 3))); err == nil {
+		t.Fatal("missing TotalCount must fail")
+	}
+	if _, err := collectAliDNSPages(pages(body(dara.Int64(150), 100), body(dara.Int64(150), 0))); err == nil {
+		t.Fatal("an empty page before reaching TotalCount must fail")
+	}
+	// 记录在翻页期间移动，第二页重复了第一页的记录：报错。
+	withIDs := func(total int64, ids ...string) *alidns.DescribeSubDomainRecordsResponseBody {
+		recs := make([]*rec, len(ids))
+		for i, id := range ids {
+			recs[i] = &rec{RR: dara.String("x"), RecordId: dara.String(id)}
+		}
+		return &alidns.DescribeSubDomainRecordsResponseBody{TotalCount: dara.Int64(total), DomainRecords: &alidns.DescribeSubDomainRecordsResponseBodyDomainRecords{Record: recs}}
+	}
+	if _, err := collectAliDNSPages(pages(withIDs(4, "a", "b"), withIDs(4, "b", "c"))); err == nil {
+		t.Fatal("a record repeated across pages must fail")
+	}
+	if got, err := collectAliDNSPages(pages(withIDs(4, "a", "b"), withIDs(4, "c", "d"))); err != nil || len(got) != 4 {
+		t.Fatalf("distinct pages: got=%d err=%v", len(got), err)
+	}
+	// 翻页期间有记录被删，第二页的总数变小：不能当成已读完。
+	if _, err := collectAliDNSPages(pages(body(dara.Int64(150), 100), body(dara.Int64(90), 40))); err == nil {
+		t.Fatal("TotalCount changing between pages must fail")
+	}
+	// 翻页期间新增了记录：同样报错（第二页给足 60 条，若放过总数增长就会返回成功，测试会失败）。
+	if _, err := collectAliDNSPages(pages(body(dara.Int64(150), 100), body(dara.Int64(160), 60))); err == nil {
+		t.Fatal("TotalCount growing between pages must fail")
+	}
+	big := func(p int64) (*alidns.DescribeSubDomainRecordsResponseBody, error) {
+		return body(dara.Int64(100000), 100), nil
+	}
+	if _, err := collectAliDNSPages(big); err == nil {
+		t.Fatal("page limit with records outstanding must fail")
+	}
+	if _, err := collectAliDNSPages(func(int64) (*alidns.DescribeSubDomainRecordsResponseBody, error) { return nil, errors.New("boom") }); err == nil {
+		t.Fatal("fetch error must propagate")
 	}
 }

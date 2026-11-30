@@ -5,8 +5,8 @@ package apply
 // 用法：在 CA 管理里添加自定义 CA，地址填 acm://<region>?access_id=<aws 类型授权 id>，
 // 申请节点选这个 CA 时走这里，不走 ACME。证书由 ACM 签发（198 天）并在到期前自动续期，
 // allinssl 每次执行只查一次 ACM，序列号变了才导出一次，再交给后面的部署节点。
-// 第一次申请时用申请节点的 DNS 授权自动写入 ACM 的验证 CNAME（aws=Route53、aliyun=云解析），
-// 这条记录要一直保留，ACM 续期也靠它。
+// 第一次申请时用申请节点的 DNS 授权自动写入 ACM 的验证 CNAME（aws=Route53、aliyun=云解析）；
+// 已有同名不同值的记录时不覆盖、报错。这条记录要一直保留，ACM 续期也靠它。
 
 import (
 	"ALLinSSL/backend/internal/access"
@@ -106,7 +106,7 @@ type acmExportRequest struct {
 }
 
 type acmExportDeps struct {
-	upsertCNAMEs func(ctx context.Context, records []acmValidationRecord) error
+	ensureCNAMEs func(ctx context.Context, records []acmValidationRecord) error
 	// findLocalByLeaf 在本地证书库里找叶子证书完全相同的证书（含私钥），找不到返回 nil。
 	findLocalByLeaf func(leafDER []byte) (map[string]any, error)
 	saveCert        func(key, certPEM, issuerPEM string) error
@@ -197,8 +197,8 @@ func applyACMExport(req acmExportRequest, logger *public.Logger) (map[string]any
 		return nil, err
 	}
 	deps := acmExportDeps{
-		upsertCNAMEs: func(ctx context.Context, records []acmValidationRecord) error {
-			return upsertACMValidationCNAMEs(ctx, req.Provider, req.ProviderID, req.NameServers, req.Proxy, records, logger)
+		ensureCNAMEs: func(ctx context.Context, records []acmValidationRecord) error {
+			return ensureACMValidationCNAMEs(ctx, req.Provider, req.ProviderID, req.NameServers, req.Proxy, records, logger)
 		},
 		findLocalByLeaf: findLocalCertByLeaf,
 		saveCert: func(key, certPEM, issuerPEM string) error {
@@ -245,9 +245,9 @@ func runACMExport(ctx context.Context, c acmAPI, domains []string, keyAlg acmtyp
 		}
 		records := acmPendingRecords(detail.DomainValidationOptions)
 		if len(records) > 0 {
-			logger.Debug("写入 ACM 验证 CNAME：" + formatACMRecords(records))
-			if err := deps.upsertCNAMEs(ctx, records); err != nil {
-				return nil, fmt.Errorf("写入 ACM 验证 CNAME 失败（也可以手动添加：%s）：%w", formatACMRecords(records), err)
+			logger.Debug("检查/写入 ACM 验证 CNAME：" + formatACMRecords(records))
+			if err := deps.ensureCNAMEs(ctx, records); err != nil {
+				return nil, fmt.Errorf("处理 ACM 验证 CNAME 失败（需要的记录：%s）：%w", formatACMRecords(records), err)
 			}
 		}
 		detail, err = waitACMIssued(ctx, c, arn, max(time.Until(deadline), 0), deps.pollInterval, logger)
@@ -322,9 +322,9 @@ func checkACMRenewal(ctx context.Context, detail *acmtypes.CertificateDetail, de
 	switch rs.RenewalStatus {
 	case acmtypes.RenewalStatusPendingValidation:
 		if records := acmPendingRecords(rs.DomainValidationOptions); len(records) > 0 {
-			logger.Debug("ACM 续期在等待 DNS 验证，补写 CNAME：" + formatACMRecords(records))
-			if err := deps.upsertCNAMEs(ctx, records); err != nil {
-				return fmt.Errorf("ACM 续期在等待 DNS 验证，补写 CNAME 失败（请手动添加：%s）：%w", formatACMRecords(records), err)
+			logger.Debug("ACM 续期在等待 DNS 验证，检查/补写 CNAME：" + formatACMRecords(records))
+			if err := deps.ensureCNAMEs(ctx, records); err != nil {
+				return fmt.Errorf("ACM 续期在等待 DNS 验证，检查/补写 CNAME 失败（需要的记录：%s）：%w", formatACMRecords(records), err)
 			}
 		}
 	case acmtypes.RenewalStatusFailed:
@@ -783,8 +783,9 @@ func newAWSConfig(ctx context.Context, creds map[string]string, region, proxy st
 	return awsconfig.LoadDefaultConfig(ctx, opts...)
 }
 
-// upsertACMValidationCNAMEs 用申请节点的 DNS 授权写入验证 CNAME。
-func upsertACMValidationCNAMEs(ctx context.Context, provider, providerID string, nameServers []string, proxy string, records []acmValidationRecord, logger *public.Logger) error {
+// ensureACMValidationCNAMEs 用申请节点的 DNS 授权写入验证 CNAME：已有同名同值的跳过，
+// 同名不同值的不覆盖、直接报错（可能是别的账号或别的用途的记录），没有才新建。
+func ensureACMValidationCNAMEs(ctx context.Context, provider, providerID string, nameServers []string, proxy string, records []acmValidationRecord, logger *public.Logger) error {
 	if len(records) == 0 {
 		return nil
 	}
@@ -794,12 +795,25 @@ func upsertACMValidationCNAMEs(ctx context.Context, provider, providerID string,
 	}
 	switch provider {
 	case "aws":
-		return upsertRoute53CNAMEs(ctx, creds, nameServers, proxy, records, logger)
+		return ensureRoute53CNAMEs(ctx, creds, nameServers, proxy, records, logger)
 	case "aliyun":
-		return upsertAliDNSCNAMEs(ctx, creds, nameServers, proxy, records, logger)
+		return ensureAliDNSCNAMEs(ctx, creds, nameServers, proxy, records, logger)
 	default:
 		return fmt.Errorf("DNS 授权类型 %s 不支持自动写入 CNAME", provider)
 	}
+}
+
+// checkExistingCNAME 比较已有记录和 ACM 要求的值：相同返回 true；不同返回错误，调用方不能覆盖。
+func checkExistingCNAME(r acmValidationRecord, existingValue string) (bool, error) {
+	// ACM 也接受去掉开头下划线的值（有的 DNS 服务商不允许值以下划线开头），记录名的下划线不能去。
+	norm := func(v string) string {
+		return strings.TrimPrefix(strings.ToLower(dns01.UnFqdn(strings.TrimSpace(v))), "_")
+	}
+	if norm(existingValue) == norm(r.Value) {
+		return true, nil
+	}
+	return false, fmt.Errorf("已有同名 CNAME %s → %s，和 ACM 要求的 %s 不同，没有覆盖，请人工确认这条记录的用途",
+		r.Name, existingValue, r.Value)
 }
 
 func findZone(fqdn string, nameServers []string) (string, error) {
@@ -817,7 +831,7 @@ func findZone(fqdn string, nameServers []string) (string, error) {
 	return dns01.FindZoneByFqdnCustom(fqdn, dns01.ParseNameservers(servers))
 }
 
-func upsertRoute53CNAMEs(ctx context.Context, creds map[string]string, nameServers []string, proxy string, records []acmValidationRecord, logger *public.Logger) error {
+func ensureRoute53CNAMEs(ctx context.Context, creds map[string]string, nameServers []string, proxy string, records []acmValidationRecord, logger *public.Logger) error {
 	cfg, err := newAWSConfig(ctx, creds, creds["region"], proxy)
 	if err != nil {
 		return err
@@ -832,12 +846,24 @@ func upsertRoute53CNAMEs(ctx context.Context, creds map[string]string, nameServe
 		if err != nil {
 			return err
 		}
+		existing, found, err := getRoute53CNAME(ctx, client, zoneID, r.Name)
+		if err != nil {
+			return err // 查询失败，或同名有带路由策略的记录
+		}
+		if found {
+			if _, err := checkExistingCNAME(r, existing); err != nil {
+				return err
+			}
+			logger.Debug(fmt.Sprintf("Route53 区域 %s 已有这条记录，跳过：%s", zone, r))
+			continue
+		}
+		// 用 CREATE 不用 UPSERT：查完到写入之间如果有人建了同名记录，Route53 会拒绝，不会覆盖。
 		_, err = client.ChangeResourceRecordSets(ctx, &route53.ChangeResourceRecordSetsInput{
 			HostedZoneId: aws.String(zoneID),
 			ChangeBatch: &r53types.ChangeBatch{
 				Comment: aws.String("ACM DNS validation (allinssl)"),
 				Changes: []r53types.Change{{
-					Action: r53types.ChangeActionUpsert,
+					Action: r53types.ChangeActionCreate,
 					ResourceRecordSet: &r53types.ResourceRecordSet{
 						Name:            aws.String(r.Name),
 						Type:            r53types.RRTypeCname,
@@ -848,11 +874,52 @@ func upsertRoute53CNAMEs(ctx context.Context, creds map[string]string, nameServe
 			},
 		})
 		if err != nil {
+			// 并发：别的节点刚建了同一条记录。再查一次，值相同就算成功。
+			if existing, found, getErr := getRoute53CNAME(ctx, client, zoneID, r.Name); getErr != nil && found {
+				return getErr
+			} else if getErr == nil && found {
+				if _, cmpErr := checkExistingCNAME(r, existing); cmpErr != nil {
+					return cmpErr
+				}
+				logger.Debug(fmt.Sprintf("Route53 区域 %s 已有这条记录（并发创建），跳过：%s", zone, r))
+				continue
+			}
 			return fmt.Errorf("Route53 写入 %s 失败：%w", r.Name, err)
 		}
-		logger.Debug(fmt.Sprintf("已在 Route53 区域 %s（%s）写入 %s", zone, zoneID, r))
+		logger.Debug(fmt.Sprintf("已在 Route53 区域 %s（%s）新建 %s", zone, zoneID, r))
 	}
 	return nil
+}
+
+// getRoute53CNAME 查同名 CNAME 记录，返回它的值。同名有多条（加权、故障转移等路由策略）时
+// ACM 可能解析到其中任意一条，不好判断，当成冲突报错。
+func getRoute53CNAME(ctx context.Context, client *route53.Client, zoneID, name string) (string, bool, error) {
+	out, err := client.ListResourceRecordSets(ctx, &route53.ListResourceRecordSetsInput{
+		HostedZoneId:    aws.String(zoneID),
+		StartRecordName: aws.String(name),
+		StartRecordType: r53types.RRTypeCname,
+		MaxItems:        aws.Int32(10),
+	})
+	if err != nil {
+		return "", false, fmt.Errorf("查询 Route53 记录 %s 失败：%w", name, err)
+	}
+	var matches []r53types.ResourceRecordSet
+	for _, rr := range out.ResourceRecordSets {
+		if rr.Type == r53types.RRTypeCname && strings.EqualFold(dns01.ToFqdn(aws.ToString(rr.Name)), dns01.ToFqdn(name)) {
+			matches = append(matches, rr)
+		}
+	}
+	switch {
+	case len(matches) == 0:
+		return "", false, nil
+	case len(matches) > 1 || aws.ToString(matches[0].SetIdentifier) != "":
+		return "", true, fmt.Errorf("Route53 里 %s 有带路由策略的 CNAME 记录，没有覆盖，请人工确认这条记录的用途", name)
+	case len(matches[0].ResourceRecords) == 0:
+		// 别名记录等没有普通值的情况，当成不同值处理，不覆盖。
+		return "(非普通 CNAME 记录)", true, nil
+	default:
+		return aws.ToString(matches[0].ResourceRecords[0].Value), true, nil
+	}
 }
 
 // findRoute53ZoneID 找同名的公有区域；有多个同名公有区域时（比如迁移中）不猜，直接报错。
@@ -881,7 +948,7 @@ func findRoute53ZoneID(ctx context.Context, client *route53.Client, zone string)
 	}
 }
 
-func upsertAliDNSCNAMEs(ctx context.Context, creds map[string]string, nameServers []string, proxy string, records []acmValidationRecord, logger *public.Logger) error {
+func ensureAliDNSCNAMEs(ctx context.Context, creds map[string]string, nameServers []string, proxy string, records []acmValidationRecord, logger *public.Logger) error {
 	ak, sk := creds["access_key_id"], creds["access_key_secret"]
 	if ak == "" || sk == "" {
 		return errors.New("aliyun 授权缺少 access_key_id 或 access_key_secret")
@@ -904,54 +971,156 @@ func upsertAliDNSCNAMEs(ctx context.Context, creds map[string]string, nameServer
 			return err
 		}
 		zoneName := dns01.UnFqdn(zone)
-		value := dns01.UnFqdn(r.Value)
-		// 按完整子域名精确查（DescribeDomainRecords 的 RRKeyWord 是模糊匹配，还要翻页）。
-		listReq := new(alidns.DescribeSubDomainRecordsRequest).SetDomainName(zoneName).
-			SetSubDomain(dns01.UnFqdn(r.Name)).SetType("CNAME").SetLine("default").SetPageSize(100)
-		resp, err := alidns.DescribeSubDomainRecordsWithContext(ctx, client, listReq, &dara.RuntimeOptions{})
+		existing, err := getAliDNSCNAME(ctx, client, zoneName, rr, r)
 		if err != nil {
-			return fmt.Errorf("查询阿里云解析记录 %s 失败：%w", r.Name, err)
+			return err
 		}
-		var existing *alidns.DescribeSubDomainRecordsResponseBodyDomainRecordsRecord
-		if resp.Body != nil && resp.Body.DomainRecords != nil {
-			for _, rec := range resp.Body.DomainRecords.Record {
-				// ACM 从默认线路解析，只管默认线路的记录，其他线路不动。
-				if strings.EqualFold(dara.StringValue(rec.RR), rr) && (rec.Line == nil || dara.StringValue(rec.Line) == "default") {
-					existing = rec
-					break
-				}
+		if existing != nil {
+			if err := acceptAliDNSCNAME(ctx, client, zoneName, r, existing, logger); err != nil {
+				return err
 			}
-		}
-		if existing == nil {
-			add := new(alidns.AddDomainRecordRequest).SetDomainName(zoneName).SetRR(rr).SetType("CNAME").
-				SetValue(value).SetTTL(600).SetLine("default")
-			if _, err := alidns.AddDomainRecordWithContext(ctx, client, add, &dara.RuntimeOptions{}); err != nil {
-				// 别的节点同时加了同一条记录（同账号同域名的验证记录相同）。
-				if strings.Contains(err.Error(), "DomainRecordDuplicate") {
-					logger.Debug(fmt.Sprintf("阿里云解析 %s 已有这条记录（并发添加）：%s", zoneName, r))
-					continue
-				}
-				return fmt.Errorf("添加阿里云解析记录 %s 失败：%w", r.Name, err)
-			}
-			logger.Debug(fmt.Sprintf("已在阿里云解析 %s 添加 %s", zoneName, r))
 			continue
 		}
-		recordID := dara.StringValue(existing.RecordId)
-		if !strings.EqualFold(dns01.UnFqdn(dara.StringValue(existing.Value)), value) {
-			upd := new(alidns.UpdateDomainRecordRequest).SetRecordId(recordID).SetRR(rr).SetType("CNAME").SetValue(value).SetLine("default")
-			if _, err := alidns.UpdateDomainRecordWithContext(ctx, client, upd, &dara.RuntimeOptions{}); err != nil {
-				return fmt.Errorf("修改阿里云解析记录 %s 失败：%w", r.Name, err)
+		add := new(alidns.AddDomainRecordRequest).SetDomainName(zoneName).SetRR(rr).SetType("CNAME").
+			SetValue(dns01.UnFqdn(r.Value)).SetTTL(600).SetLine("default")
+		if _, err := alidns.AddDomainRecordWithContext(ctx, client, add, &dara.RuntimeOptions{}); err != nil {
+			// 并发：别的节点刚加了同一条记录。再查一次，值相同就算成功；查到冲突要把冲突信息报出来。
+			again, getErr := getAliDNSCNAME(ctx, client, zoneName, rr, r)
+			if getErr != nil {
+				return fmt.Errorf("添加阿里云解析记录 %s 失败（%v）：%w", r.Name, err, getErr)
 			}
-			logger.Debug(fmt.Sprintf("已在阿里云解析 %s 修改 %s", zoneName, r))
+			if again != nil {
+				logger.Debug(fmt.Sprintf("阿里云解析 %s 添加时发现已有同名记录（并发添加）：%s", zoneName, r))
+				if err := acceptAliDNSCNAME(ctx, client, zoneName, r, again, logger); err != nil {
+					return err
+				}
+				continue
+			}
+			return fmt.Errorf("添加阿里云解析记录 %s 失败：%w", r.Name, err)
 		}
-		// 记录被停用时值对也解析不到，要重新启用。
-		if !strings.EqualFold(dara.StringValue(existing.Status), "ENABLE") {
-			st := new(alidns.SetDomainRecordStatusRequest).SetRecordId(recordID).SetStatus("Enable")
-			if _, err := alidns.SetDomainRecordStatusWithContext(ctx, client, st, &dara.RuntimeOptions{}); err != nil {
-				return fmt.Errorf("启用阿里云解析记录 %s 失败：%w", r.Name, err)
-			}
-			logger.Debug(fmt.Sprintf("已在阿里云解析 %s 启用 %s", zoneName, r))
+		logger.Debug(fmt.Sprintf("已在阿里云解析 %s 新建 %s", zoneName, r))
+		// 新建只看默认线路；再查一次，确认这期间其他线路上没有出现冲突记录。
+		if _, err := getAliDNSCNAME(ctx, client, zoneName, rr, r); err != nil {
+			return fmt.Errorf("新建后复查阿里云解析记录 %s：%w", r.Name, err)
 		}
 	}
+	return nil
+}
+
+// getAliDNSCNAME 按完整子域名精确查所有线路、所有类型的记录（DescribeDomainRecords 的 RRKeyWord 是模糊匹配），
+// 交给 pickAliDNSRecord 判断。
+func getAliDNSCNAME(ctx context.Context, client *alidns.Client, zoneName, rr string, r acmValidationRecord) (*alidns.DescribeSubDomainRecordsResponseBodyDomainRecordsRecord, error) {
+	records, err := collectAliDNSPages(func(page int64) (*alidns.DescribeSubDomainRecordsResponseBody, error) {
+		req := new(alidns.DescribeSubDomainRecordsRequest).SetDomainName(zoneName).
+			SetSubDomain(dns01.UnFqdn(r.Name)).SetPageSize(100).SetPageNumber(page)
+		resp, err := alidns.DescribeSubDomainRecordsWithContext(ctx, client, req, &dara.RuntimeOptions{})
+		if err != nil {
+			return nil, err
+		}
+		return resp.Body, nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("查询阿里云解析记录 %s 失败：%w", r.Name, err)
+	}
+	return pickAliDNSRecord(records, rr, r)
+}
+
+// collectAliDNSPages 读完所有分页。所有线路的记录都要看完再判断，后面页里的冲突记录不能漏：
+// 缺 TotalCount、没读够条数就遇到空页、翻到上限还没读完，都报错，不拿不完整的结果做判断。
+func collectAliDNSPages(fetch func(page int64) (*alidns.DescribeSubDomainRecordsResponseBody, error)) ([]*alidns.DescribeSubDomainRecordsResponseBodyDomainRecordsRecord, error) {
+	const maxPages = 50
+	var records []*alidns.DescribeSubDomainRecordsResponseBodyDomainRecordsRecord
+	seen := map[string]bool{}
+	total := int64(-1)
+	for page := int64(1); ; page++ {
+		body, err := fetch(page)
+		if err != nil {
+			return nil, err
+		}
+		if body == nil || body.TotalCount == nil {
+			return nil, errors.New("返回结果缺少 TotalCount，无法确认是否读完")
+		}
+		// 以第一页的总数为准；翻页期间记录有增删时分页会错位，可能漏记录，直接报错，下次执行再查。
+		if total < 0 {
+			total = *body.TotalCount
+		} else if *body.TotalCount != total {
+			return nil, fmt.Errorf("翻页期间记录数从 %d 变成 %d，结果可能不完整，不做判断", total, *body.TotalCount)
+		}
+		var got []*alidns.DescribeSubDomainRecordsResponseBodyDomainRecordsRecord
+		if body.DomainRecords != nil {
+			got = body.DomainRecords.Record
+		}
+		// 记录在翻页期间移动时，后一页可能重复前一页的记录而漏掉别的，重复就报错。
+		for _, rec := range got {
+			if id := dara.StringValue(rec.RecordId); id != "" {
+				if seen[id] {
+					return nil, fmt.Errorf("第 %d 页出现重复记录 %s，结果可能不完整，不做判断", page, id)
+				}
+				seen[id] = true
+			}
+		}
+		records = append(records, got...)
+		if int64(len(records)) >= total {
+			return records, nil
+		}
+		if len(got) == 0 {
+			return nil, fmt.Errorf("第 %d 页没有返回记录，只读到 %d/%d 条，不做判断", page, len(records), total)
+		}
+		if page >= maxPages {
+			return nil, fmt.Errorf("记录太多（%d 条），翻了 %d 页还没读完，不做判断", total, maxPages)
+		}
+	}
+}
+
+// pickAliDNSRecord 在同名 CNAME 里找默认线路上可以复用的那条：
+//   - 任何线路上有不同值的 CNAME 或其他类型的记录都报冲突、不覆盖：这个名字被别的用途占用了，而且 ACM 从海外查询时
+//     可能解析到「境外」等线路上的那条；
+//   - 默认线路上有多条（负载均衡）也报冲突；
+//   - 返回默认线路上同值的记录，没有就返回 nil（调用方新建默认线路记录）。
+func pickAliDNSRecord(records []*alidns.DescribeSubDomainRecordsResponseBodyDomainRecordsRecord, rr string, r acmValidationRecord) (*alidns.DescribeSubDomainRecordsResponseBodyDomainRecordsRecord, error) {
+	var defaults []*alidns.DescribeSubDomainRecordsResponseBodyDomainRecordsRecord
+	for _, rec := range records {
+		if !strings.EqualFold(dara.StringValue(rec.RR), rr) {
+			continue
+		}
+		line := dara.StringValue(rec.Line)
+		if line == "" {
+			line = "default"
+		}
+		// 同名的其他类型记录（比如境外线路上的 A 记录）也会让 ACM 解析不到验证 CNAME，算冲突。
+		if typ := dara.StringValue(rec.Type); !strings.EqualFold(typ, "CNAME") {
+			return nil, fmt.Errorf("阿里云解析线路 %s 上已有同名 %s 记录 %s → %s，和 ACM 验证 CNAME 冲突，没有覆盖，请人工确认这条记录的用途",
+				line, typ, r.Name, dara.StringValue(rec.Value))
+		}
+		if _, err := checkExistingCNAME(r, dara.StringValue(rec.Value)); err != nil {
+			return nil, fmt.Errorf("阿里云解析线路 %s 上%w", line, err)
+		}
+		if line == "default" {
+			defaults = append(defaults, rec)
+		}
+	}
+	if len(defaults) > 1 {
+		return nil, fmt.Errorf("阿里云解析里 %s 默认线路有 %d 条 CNAME 记录，没有覆盖，请人工确认这些记录的用途", r.Name, len(defaults))
+	}
+	if len(defaults) == 1 {
+		return defaults[0], nil
+	}
+	return nil, nil
+}
+
+// acceptAliDNSCNAME 接受已有的同名记录：值不同报错；值相同但被停用时重新启用（不改记录内容）。
+func acceptAliDNSCNAME(ctx context.Context, client *alidns.Client, zoneName string, r acmValidationRecord, rec *alidns.DescribeSubDomainRecordsResponseBodyDomainRecordsRecord, logger *public.Logger) error {
+	if _, err := checkExistingCNAME(r, dara.StringValue(rec.Value)); err != nil {
+		return err
+	}
+	if strings.EqualFold(dara.StringValue(rec.Status), "ENABLE") {
+		logger.Debug(fmt.Sprintf("阿里云解析 %s 已有这条记录，跳过：%s", zoneName, r))
+		return nil
+	}
+	st := new(alidns.SetDomainRecordStatusRequest).SetRecordId(dara.StringValue(rec.RecordId)).SetStatus("Enable")
+	if _, err := alidns.SetDomainRecordStatusWithContext(ctx, client, st, &dara.RuntimeOptions{}); err != nil {
+		return fmt.Errorf("启用阿里云解析记录 %s 失败：%w", r.Name, err)
+	}
+	logger.Debug(fmt.Sprintf("已在阿里云解析 %s 启用 %s", zoneName, r))
 	return nil
 }
