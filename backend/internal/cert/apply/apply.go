@@ -920,6 +920,22 @@ func Apply(cfg map[string]any, logger *public.Logger) (map[string]any, error) {
 	if !ok {
 		return nil, fmt.Errorf("参数错误：_runId")
 	}
+	// fork: CA 地址是 acm:// 时由 AWS ACM 签发可导出证书，不走 ACME（见 acm_export.go）。
+	if acmTarget, isACM, err := lookupACMExportTarget(email, ca); err != nil {
+		return nil, err
+	} else if isACM {
+		return applyACMExport(acmExportRequest{
+			Target:      acmTarget,
+			Domains:     domainArr,
+			Algorithm:   algorithm,
+			Provider:    providerStr,
+			ProviderID:  providerID,
+			NameServers: NameServers,
+			Proxy:       proxy,
+			RunID:       runId,
+			WaitTimeout: time.Duration(certificateTimeout) * time.Second,
+		}, logger)
+	}
 	var matchedCert *MatchedCert
 	var replacesCertID string
 	if ariEnabled {
