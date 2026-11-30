@@ -30,29 +30,50 @@ import (
 
 func TestParseACMExportURL(t *testing.T) {
 	cases := []struct {
-		raw      string
-		ok       bool
-		wantErr  bool
-		region   string
-		accessID string
+		raw        string
+		ok         bool
+		wantErr    bool
+		region     string
+		accessName string
+		accessID   string
 	}{
 		{raw: "https://acme-v02.api.letsencrypt.org/directory", ok: false},
 		{raw: "", ok: false},
+		{raw: "acm://ap-northeast-1?access=aws_global_acm", ok: true, region: "ap-northeast-1", accessName: "aws_global_acm"},
+		{raw: "acm://us-east-1?access=%E6%B5%B7%E5%A4%96%20acm", ok: true, region: "us-east-1", accessName: "海外 acm"},
 		{raw: "acm://ap-northeast-1?access_id=17", ok: true, region: "ap-northeast-1", accessID: "17"},
 		{raw: "  ACM://us-east-1/?access_id=3 ", ok: true, region: "us-east-1", accessID: "3"},
 		{raw: "acm://cn-northwest-1?access_id=2", ok: true, region: "cn-northwest-1", accessID: "2"},
 		{raw: "acm://ap-northeast-1", ok: true, wantErr: true},
+		{raw: "acm://ap-northeast-1?access=", ok: true, wantErr: true},
+		{raw: "acm://ap-northeast-1?access=a&access_id=1", ok: true, wantErr: true},
 		{raw: "acm://ap-northeast-1?access_id=abc", ok: true, wantErr: true},
-		{raw: "acm://tokyo?access_id=1", ok: true, wantErr: true},
+		{raw: "acm://tokyo?access=aws_global_acm", ok: true, wantErr: true},
+		{raw: "acm://ap-northeast-1?access=staging&access=production", ok: true, wantErr: true},
+		{raw: "acm://ap-northeast-1?access=prod%&access_id=17", ok: true, wantErr: true},
+		{raw: "acm://ap-northeast-1?access_id=1&access_id=2", ok: true, wantErr: true},
+		{raw: "acm://ap-northeast-1?access=Ops%2BProd", ok: true, region: "ap-northeast-1", accessName: "Ops+Prod"},
 	}
 	for _, c := range cases {
 		target, ok, err := parseACMExportURL(c.raw)
 		if ok != c.ok || (err != nil) != c.wantErr {
 			t.Fatalf("%q: ok=%v err=%v, want ok=%v wantErr=%v", c.raw, ok, err, c.ok, c.wantErr)
 		}
-		if c.ok && !c.wantErr && (target.Region != c.region || target.AccessID != c.accessID) {
+		if c.ok && !c.wantErr && (target.Region != c.region || target.AccessName != c.accessName || target.AccessID != c.accessID) {
 			t.Fatalf("%q: got %+v", c.raw, target)
 		}
+	}
+}
+
+func TestPickACMAccessID(t *testing.T) {
+	if _, err := pickACMAccessID(nil, "x"); err == nil || !strings.Contains(err.Error(), "没有名为 x") {
+		t.Fatalf("missing name: %v", err)
+	}
+	if id, err := pickACMAccessID([]map[string]any{{"id": int64(17)}}, "x"); err != nil || id != "17" {
+		t.Fatalf("single match: id=%s err=%v", id, err)
+	}
+	if _, err := pickACMAccessID([]map[string]any{{"id": int64(1)}, {"id": int64(2)}}, "x"); err == nil || !strings.Contains(err.Error(), "改名") {
+		t.Fatalf("duplicate names must fail: %v", err)
 	}
 }
 

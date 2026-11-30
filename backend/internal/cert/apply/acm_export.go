@@ -2,7 +2,7 @@ package apply
 
 // fork: AWS ACM 可导出公有证书（RequestCertificate Export=ENABLED + ExportCertificate）。
 //
-// 用法：在 CA 管理里添加自定义 CA，地址填 acm://<region>?access_id=<aws 类型授权 id>，
+// 用法：在 CA 管理里添加自定义 CA，地址填 acm://<region>?access=<aws 类型授权的名称>（也兼容 access_id=<授权 id>），
 // 申请节点选这个 CA 时走这里，不走 ACME。证书由 ACM 签发（198 天）并在到期前自动续期，
 // allinssl 每次执行只查一次 ACM，序列号变了才导出一次，再交给后面的部署节点。
 // 第一次申请时用申请节点的 DNS 授权自动写入 ACM 的验证 CNAME（aws=Route53、aliyun=云解析）；
@@ -71,8 +71,16 @@ var acmKeyAlgorithms = map[string]acmtypes.KeyAlgorithm{
 }
 
 type acmExportTarget struct {
-	Region   string
-	AccessID string
+	Region     string
+	AccessName string // acm://<region>?access=<aws 授权名称>：界面上看得到名称、看不到 id，推荐用这个
+	AccessID   string // acm://<region>?access_id=<aws 授权 id>：兼容旧写法
+}
+
+func (t *acmExportTarget) accessLabel() string {
+	if t.AccessName != "" {
+		return t.AccessName
+	}
+	return "id " + t.AccessID
 }
 
 type acmValidationRecord struct {
@@ -130,7 +138,7 @@ func parseACMExportURL(raw string) (target *acmExportTarget, ok bool, err error)
 	if !strings.HasPrefix(strings.ToLower(raw), acmExportScheme) {
 		return nil, false, nil
 	}
-	const format = "acm://<region>?access_id=<aws 授权 id>"
+	const format = "acm://<region>?access=<aws 授权名称>"
 	u, err := url.Parse(raw)
 	if err != nil {
 		return nil, true, fmt.Errorf("ACM CA 地址格式错误（应为 %s）：%w", format, err)
@@ -139,11 +147,56 @@ func parseACMExportURL(raw string) (target *acmExportTarget, ok bool, err error)
 	if !acmRegionPattern.MatchString(region) {
 		return nil, true, fmt.Errorf("ACM CA 地址里的区域无效：%q（应为 %s）", u.Host, format)
 	}
-	accessID := strings.TrimSpace(u.Query().Get("access_id"))
-	if n, err := strconv.Atoi(accessID); err != nil || n <= 0 {
-		return nil, true, fmt.Errorf("ACM CA 地址缺少有效的 access_id（应为 %s）", format)
+	// 选哪个授权决定了用哪个 AWS 账号签证书：查询串写坏、参数重复都直接报错，不能静默取第一个。
+	q, err := url.ParseQuery(u.RawQuery)
+	if err != nil {
+		return nil, true, fmt.Errorf("ACM CA 地址的参数格式错误（授权名称里的特殊字符要按 URL 编码，应为 %s）：%w", format, err)
 	}
-	return &acmExportTarget{Region: region, AccessID: accessID}, true, nil
+	if n := len(q["access"]) + len(q["access_id"]); n != 1 {
+		return nil, true, fmt.Errorf("ACM CA 地址里 access / access_id 要正好填一个，现在是 %d 个（应为 %s）", n, format)
+	}
+	name := strings.TrimSpace(q.Get("access"))
+	accessID := strings.TrimSpace(q.Get("access_id"))
+	switch {
+	case name != "":
+		return &acmExportTarget{Region: region, AccessName: name}, true, nil
+	case accessID != "":
+		if n, err := strconv.Atoi(accessID); err != nil || n <= 0 {
+			return nil, true, fmt.Errorf("ACM CA 地址里的 access_id 无效：%q（应为 %s）", accessID, format)
+		}
+		return &acmExportTarget{Region: region, AccessID: accessID}, true, nil
+	default:
+		return nil, true, fmt.Errorf("ACM CA 地址缺少 access（aws 授权名称，应为 %s）", format)
+	}
+}
+
+// resolveACMAccessID 把 CA 地址里的授权换成授权 id：按名称时只在 aws 类型的授权里找，
+// 同名的有多个时报错，不随便挑一个。
+func resolveACMAccessID(t *acmExportTarget) (string, error) {
+	if t.AccessName == "" {
+		return t.AccessID, nil
+	}
+	s, err := access.GetSqlite()
+	if err != nil {
+		return "", err
+	}
+	defer s.Close()
+	rows, err := s.Where("name=? and type=?", []interface{}{t.AccessName, "aws"}).Select()
+	if err != nil {
+		return "", fmt.Errorf("查询授权 %s 失败：%w", t.AccessName, err)
+	}
+	return pickACMAccessID(rows, t.AccessName)
+}
+
+func pickACMAccessID(rows []map[string]any, name string) (string, error) {
+	switch len(rows) {
+	case 0:
+		return "", fmt.Errorf("没有名为 %s 的 aws 授权（请在授权管理里确认名称）", name)
+	case 1:
+		return fmt.Sprint(rows[0]["id"]), nil
+	default:
+		return "", fmt.Errorf("有 %d 个名为 %s 的 aws 授权，请先改名，让名称唯一", len(rows), name)
+	}
 }
 
 // lookupACMExportTarget 按申请节点的 email + ca 找 CA 账号，地址是 acm:// 时返回目标。
@@ -170,7 +223,7 @@ func lookupACMExportTarget(email, ca string) (*acmExportTarget, bool, error) {
 }
 
 func applyACMExport(req acmExportRequest, logger *public.Logger) (map[string]any, error) {
-	logger.Debug(fmt.Sprintf("CA 是 AWS ACM 可导出证书（区域 %s，授权 %s），不走 ACME", req.Target.Region, req.Target.AccessID))
+	logger.Debug(fmt.Sprintf("CA 是 AWS ACM 可导出证书（区域 %s，授权 %s），不走 ACME", req.Target.Region, req.Target.accessLabel()))
 	keyAlg, ok := acmKeyAlgorithms[req.Algorithm]
 	if !ok {
 		return nil, fmt.Errorf("ACM 只支持 RSA2048、EC256、EC384 三种密钥算法，当前是 %s", req.Algorithm)
@@ -185,12 +238,16 @@ func applyACMExport(req acmExportRequest, logger *public.Logger) (map[string]any
 	ctx, cancel := context.WithTimeout(context.Background(), req.WaitTimeout+5*time.Minute)
 	defer cancel()
 
-	creds, accessType, err := loadAccessCreds(req.Target.AccessID)
+	accessID, err := resolveACMAccessID(req.Target)
+	if err != nil {
+		return nil, err
+	}
+	creds, accessType, err := loadAccessCreds(accessID)
 	if err != nil {
 		return nil, err
 	}
 	if accessType != "aws" {
-		return nil, fmt.Errorf("ACM CA 用的授权 %s 不是 aws 类型（当前 %s）", req.Target.AccessID, accessType)
+		return nil, fmt.Errorf("ACM CA 用的授权 %s 不是 aws 类型（当前 %s）", req.Target.accessLabel(), accessType)
 	}
 	awsCfg, err := newAWSConfig(ctx, creds, req.Target.Region, req.Proxy)
 	if err != nil {
