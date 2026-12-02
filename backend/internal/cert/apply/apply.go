@@ -633,7 +633,12 @@ func getARILeafAndReplacesID(certPEM any) (*x509.Certificate, string, error) {
 }
 
 // ARI 不可用时回退原来的 end_day 续签判断，避免影响旧行为。
+// 本地证书已过期就一定续签，不受 end_day 取值（如负数）影响。
 func fallbackLocalRenewalDecision(matchedCert *MatchedCert, endDay int, logger *public.Logger) bool {
+	if matchedCert.DaysLeft <= 0 {
+		logger.Debug("本地证书已过期，继续申请新证书")
+		return false
+	}
 	if int(matchedCert.DaysLeft) > endDay {
 		logger.Debug(fmt.Sprintf("ARI不可用，回退本地续签判断：剩余天数 %d 大于 %d，跳过申请", int(matchedCert.DaysLeft), endDay))
 		return true
@@ -644,18 +649,13 @@ func fallbackLocalRenewalDecision(matchedCert *MatchedCert, endDay int, logger *
 
 // 根据 CA 返回的 ARI renewalInfo 判断本次是否跳过续签。
 // 返回值中的 string 是下新订单时要携带的 replaces CertID。
+// 只有 CA 对这张证书给出了有效的 renewalInfo（说明是它签发的）才带 replaces：
+// 换了 CA 后本地最新证书可能是别家签的，带上会被新 CA 以 malformed 拒绝。
 func shouldSkipByARI(client *lego.Client, matchedCert *MatchedCert, endDay int, logger *public.Logger) (bool, string) {
 	leaf, replacesCertID, err := getARILeafAndReplacesID(matchedCert.Data["cert"])
 	if err != nil {
 		logger.Debug("ARI证书解析失败，回退本地续签判断：" + err.Error())
 		return fallbackLocalRenewalDecision(matchedCert, endDay, logger), ""
-	}
-	if replacesCertID != "" {
-		logger.Debug("ARI replaces CertID: " + replacesCertID)
-	}
-	if matchedCert.DaysLeft <= 0 {
-		logger.Debug("ARI已启用，但本地证书已过期，继续申请新证书")
-		return false, replacesCertID
 	}
 
 	renewalInfo, err := client.Certificate.GetRenewalInfo(certificate.RenewalInfoRequest{Cert: leaf})
@@ -665,12 +665,24 @@ func shouldSkipByARI(client *lego.Client, matchedCert *MatchedCert, endDay int, 
 		} else {
 			logger.Debug("ARI查询失败，回退本地续签判断：" + err.Error())
 		}
-		return fallbackLocalRenewalDecision(matchedCert, endDay, logger), replacesCertID
+		return fallbackLocalRenewalDecision(matchedCert, endDay, logger), ""
+	}
+	// lego 不检查 renewalInfo 的 HTTP 状态码，CA 返回的错误（如不认识这张证书）会被解析成零值窗口。
+	// RFC 9773 4.2：end 不晚于 start 的 RenewalInfo 无效，客户端必须当作没有收到响应。
+	window := renewalInfo.SuggestedWindow
+	if window.Start.IsZero() || !window.End.After(window.Start) {
+		logger.Debug("ARI未返回有效的续签窗口（CA可能不认识这张证书，如换了CA），不带replaces，回退本地续签判断")
+		return fallbackLocalRenewalDecision(matchedCert, endDay, logger), ""
 	}
 
-	logger.Debug(fmt.Sprintf("ARI建议续签窗口：%s - %s", renewalInfo.SuggestedWindow.Start.Format(time.RFC3339), renewalInfo.SuggestedWindow.End.Format(time.RFC3339)))
+	logger.Debug("ARI replaces CertID: " + replacesCertID)
+	logger.Debug(fmt.Sprintf("ARI建议续签窗口：%s - %s", window.Start.Format(time.RFC3339), window.End.Format(time.RFC3339)))
 	if renewalInfo.ExplanationURL != "" {
 		logger.Debug("ARI说明地址：" + renewalInfo.ExplanationURL)
+	}
+	if matchedCert.DaysLeft <= 0 {
+		logger.Debug("ARI已启用，但本地证书已过期，继续申请新证书")
+		return false, replacesCertID
 	}
 
 	now := time.Now().UTC()
